@@ -6,9 +6,13 @@ import json
 import stat
 import tempfile
 import unittest
+from collections import namedtuple
 from pathlib import Path
+from unittest import mock
 
 from onitok_cli.cli import main
+
+DiskUsage = namedtuple("DiskUsage", "total used free")
 
 
 class CliTests(unittest.TestCase):
@@ -27,15 +31,49 @@ class CliTests(unittest.TestCase):
             self.assertIn("INGRESS_HTTPS_PORT=8443", text)
             self.assertNotIn("change-me-in-production", text)
 
-    def test_doctor_validates_files_and_env(self) -> None:
+    def test_doctor_validates_files_limits_disk_and_env(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "compose.yml").write_text("name: test\n", encoding="utf-8")
+            (root / "compose.yml").write_text("name: test\nservices:\n  app:\n    mem_limit: 256m\n    pids_limit: 128\n", encoding="utf-8")
+            (root / "config").mkdir()
+            for name in ("Caddyfile", "personauth.config.php", "lockerless.config.php"):
+                (root / "config" / name).write_text("ok", encoding="utf-8")
+            (root / "hostguard").mkdir()
+            (root / "hostguard" / "onitok-local-box.hostguard.json").write_text(
+                json.dumps({"schema": "wellmanifest.hostguard/policy/v1", "id": "onitok.test", "thresholds": {"storagePercent": 90}}),
+                encoding="utf-8",
+            )
+            self.assertEqual(main(["init", "--dir", tmp, "--domain", "onitok.internal", "--tenant", "acme"]), 0)
+            with mock.patch("onitok_cli.cli.shutil.disk_usage", return_value=DiskUsage(100 * 1024**3, 20 * 1024**3, 80 * 1024**3)):
+                self.assertEqual(main(["doctor", "--dir", tmp, "--json"]), 0)
+
+    def test_doctor_detects_missing_compose_limits_and_low_disk(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "compose.yml").write_text("name: test\nservices:\n  app:\n    image: caddy\n", encoding="utf-8")
             (root / "config").mkdir()
             for name in ("Caddyfile", "personauth.config.php", "lockerless.config.php"):
                 (root / "config" / name).write_text("ok", encoding="utf-8")
             self.assertEqual(main(["init", "--dir", tmp, "--domain", "onitok.internal", "--tenant", "acme"]), 0)
-            self.assertEqual(main(["doctor", "--dir", tmp, "--json"]), 0)
+            with mock.patch("onitok_cli.cli.shutil.disk_usage", return_value=DiskUsage(100 * 1024**3, 98 * 1024**3, 2 * 1024**3)):
+                self.assertEqual(main(["doctor", "--dir", tmp, "--min-disk-gb", "5", "--json"]), 1)
+
+    def test_hostguard_check_validates_policy_and_pressure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "compose.yml").write_text("name: test\nservices:\n  app:\n    mem_limit: 256m\n    pids_limit: 128\n", encoding="utf-8")
+            (root / "hostguard").mkdir()
+            (root / "hostguard" / "onitok-local-box.hostguard.json").write_text(
+                json.dumps({"schema": "wellmanifest.hostguard/policy/v1", "id": "onitok.test", "thresholds": {"storagePercent": 90, "ramPercent": 99, "swapPercent": 99}}),
+                encoding="utf-8",
+            )
+            with mock.patch("onitok_cli.cli.shutil.disk_usage", return_value=DiskUsage(100 * 1024**3, 20 * 1024**3, 80 * 1024**3)), \
+                 mock.patch("onitok_cli.cli._read_proc_mem_signals", return_value={"ramPercent": 20.0, "swapPercent": 10.0, "commitPercent": 30.0, "memoryPressureFull": 0.0, "ioPressureFull": 0.0}):
+                self.assertEqual(main(["hostguard", "check", "--dir", tmp, "--json"]), 0)
+
+            (root / "hostguard" / "onitok-local-box.hostguard.json").write_text(json.dumps({"schema": "bad"}), encoding="utf-8")
+            with mock.patch("onitok_cli.cli.shutil.disk_usage", return_value=DiskUsage(100 * 1024**3, 20 * 1024**3, 80 * 1024**3)):
+                self.assertEqual(main(["hostguard", "check", "--dir", tmp, "--json"]), 1)
 
     def test_tenant_scope_validation_and_persistence(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

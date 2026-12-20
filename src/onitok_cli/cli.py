@@ -79,8 +79,144 @@ def _parse_env(env_file: Path) -> dict[str, str]:
     return values
 
 
+def _check_compose_limits(compose_file: Path) -> tuple[bool, str]:
+    text = compose_file.read_text(encoding="utf-8", errors="replace")
+    has_mem = "mem_limit:" in text or "memory:" in text
+    has_pids = "pids_limit:" in text
+    if has_mem and has_pids:
+        return True, "mem_limit and pids_limit declared"
+    missing = []
+    if not has_mem:
+        missing.append("mem_limit")
+    if not has_pids:
+        missing.append("pids_limit")
+    return False, "missing " + ",".join(missing)
+
+
+def _check_hostguard_policy(policy_file: Path) -> tuple[bool, str, dict[str, Any] | None]:
+    if not policy_file.is_file():
+        return False, "missing hostguard/onitok-local-box.hostguard.json", None
+    try:
+        doc = json.loads(policy_file.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        return False, f"invalid JSON: {exc}", None
+    if doc.get("schema") != "wellmanifest.hostguard/policy/v1":
+        return False, f"unexpected schema: {doc.get('schema')}", None
+    if not isinstance(doc.get("thresholds"), dict):
+        return False, "missing thresholds object", None
+    return True, f"policy={doc.get('id', 'ok')}", doc
+
+
+def _read_proc_mem_signals() -> dict[str, float]:
+    meminfo: dict[str, float] = {}
+    mem_path = Path("/proc/meminfo")
+    if mem_path.is_file():
+        for line in mem_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[0].endswith(":"):
+                try:
+                    meminfo[parts[0][:-1]] = float(parts[1])
+                except ValueError:
+                    continue
+    total_kb = meminfo.get("MemTotal", 0.0)
+    avail_kb = meminfo.get("MemAvailable", meminfo.get("MemFree", 0.0))
+    swap_total = meminfo.get("SwapTotal", 0.0)
+    swap_free = meminfo.get("SwapFree", 0.0)
+    commit_limit = meminfo.get("CommitLimit", 0.0)
+    committed = meminfo.get("Committed_AS", 0.0)
+
+    ram_pct = round(100.0 * (total_kb - avail_kb) / total_kb, 2) if total_kb > 0 else 0.0
+    swap_pct = round(100.0 * (swap_total - swap_free) / swap_total, 2) if swap_total > 0 else 0.0
+    basis = commit_limit if commit_limit > 0 else (total_kb + swap_total)
+    commit_pct = round(100.0 * committed / basis, 2) if basis > 0 else 0.0
+
+    psi_mem = 0.0
+    psi_io = 0.0
+    for name, target in (("memory", "mem"), ("io", "io")):
+        p = Path(f"/proc/pressure/{name}")
+        if p.is_file():
+            for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("full "):
+                    for tok in line.split():
+                        if tok.startswith("avg10="):
+                            val = float(tok.split("=", 1)[1])
+                            if target == "mem":
+                                psi_mem = val
+                            else:
+                                psi_io = val
+    return {
+        "ramPercent": ram_pct,
+        "swapPercent": swap_pct,
+        "commitPercent": commit_pct,
+        "memoryPressureFull": psi_mem,
+        "ioPressureFull": psi_io,
+    }
+
+
+def cmd_hostguard(args: argparse.Namespace) -> int:
+    """Validate HostGuard policy, Compose limits, systemd-oomd, and live host floor."""
+    target_dir = Path(args.dir).resolve()
+    policy_path = target_dir / "hostguard" / "onitok-local-box.hostguard.json"
+    policy_ok, policy_detail, policy_doc = _check_hostguard_policy(policy_path)
+
+    compose_path = target_dir / "compose.yml"
+    compose_ok, compose_detail = (
+        _check_compose_limits(compose_path) if compose_path.is_file() else (False, "missing compose.yml")
+    )
+
+    usage = shutil.disk_usage(target_dir if target_dir.exists() else Path("/"))
+    free_gb = round(usage.free / (1024 ** 3), 2)
+    free_pct = round(100.0 * usage.free / usage.total, 2) if usage.total > 0 else 0.0
+    storage_pct = round(100.0 - free_pct, 2)
+
+    thresholds = (policy_doc or {}).get("thresholds") or {}
+    max_storage_pct = float(thresholds.get("storagePercent", 90.0))
+    max_swap_pct = float(thresholds.get("swapPercent", 70.0))
+    max_ram_pct = float(thresholds.get("ramPercent", 85.0))
+    min_disk_gb = float(args.min_disk_gb)
+    disk_ok = (free_gb >= min_disk_gb) and (storage_pct < max_storage_pct)
+
+    signals = _read_proc_mem_signals()
+    mem_ok = signals["ramPercent"] < max_ram_pct and signals["swapPercent"] < max_swap_pct
+
+    oomd_confs = [
+        Path("/etc/systemd/oomd.conf.d/90-onitok-hostguard.conf"),
+        Path("/etc/systemd/oomd.conf.d/90-hostguard.conf"),
+    ]
+    oomd_ok = any(p.is_file() for p in oomd_confs)
+
+    violations: list[str] = []
+    if not policy_ok:
+        violations.append(f"policy:{policy_detail}")
+    if not compose_ok:
+        violations.append(f"compose:{compose_detail}")
+    if not disk_ok:
+        violations.append(f"storage:free_gb={free_gb},used_pct={storage_pct}")
+    if not mem_ok:
+        violations.append(f"memory:ram_pct={signals['ramPercent']},swap_pct={signals['swapPercent']}")
+
+    payload = {
+        "schema": "onitok.hostguard-check/v1",
+        "ok": len(violations) == 0,
+        "dir": str(target_dir),
+        "policy": {"ok": policy_ok, "detail": policy_detail},
+        "composeLimits": {"ok": compose_ok, "detail": compose_detail},
+        "disk": {"ok": disk_ok, "freeGb": free_gb, "freePercent": free_pct, "usedPercent": storage_pct},
+        "memory": {"ok": mem_ok, **signals},
+        "systemdOomdConfigured": oomd_ok,
+        "violations": violations,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(f"HostGuard check: {'OK' if payload['ok'] else 'FAIL'} (disk_free={free_gb}GB, ram={signals['ramPercent']}%, swap={signals['swapPercent']}%)")
+        for v in violations:
+            print(f"  violation: {v}")
+    return 0 if payload["ok"] else 1
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
-    """Inspect Docker readiness, .env security, and local-box required files."""
+    """Inspect Docker readiness, .env security, HostGuard, and local-box required files."""
     target_dir = Path(args.dir).resolve()
     checks: list[dict[str, Any]] = []
     errors = 0
@@ -95,6 +231,38 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         checks.append({"check": f"file:{rel}", "ok": exists, "detail": "present" if exists else "missing"})
         if not exists:
             errors += 1
+
+    compose_path = target_dir / "compose.yml"
+    if compose_path.is_file():
+        lim_ok, lim_detail = _check_compose_limits(compose_path)
+        checks.append({"check": "compose_resource_limits", "ok": lim_ok, "detail": lim_detail})
+        if not lim_ok:
+            errors += 1
+
+    hg_dir = target_dir / "hostguard"
+    if hg_dir.is_dir():
+        hg_ok, hg_detail, _ = _check_hostguard_policy(hg_dir / "onitok-local-box.hostguard.json")
+        checks.append({"check": "hostguard_policy", "ok": hg_ok, "detail": hg_detail})
+        if not hg_ok:
+            errors += 1
+
+    min_disk_gb = float(getattr(args, "min_disk_gb", 5.0))
+    if min_disk_gb > 0:
+        usage = shutil.disk_usage(target_dir if target_dir.exists() else Path("/"))
+        free_gb = round(usage.free / (1024 ** 3), 2)
+        disk_ok = free_gb >= min_disk_gb
+        checks.append({"check": "disk_free_floor", "ok": disk_ok, "detail": f"{free_gb} GB free (min {min_disk_gb} GB)"})
+        if not disk_ok:
+            errors += 1
+
+    oomd_present = any(
+        p.is_file()
+        for p in (
+            Path("/etc/systemd/oomd.conf.d/90-onitok-hostguard.conf"),
+            Path("/etc/systemd/oomd.conf.d/90-hostguard.conf"),
+        )
+    )
+    checks.append({"check": "systemd_oomd_advisory", "ok": True, "detail": "configured" if oomd_present else "not_installed_on_host"})
 
     env_file = target_dir / ".env"
     if not env_file.is_file():
@@ -222,8 +390,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_doc = sub.add_parser("doctor", help="Check Local Box configuration and host readiness")
     p_doc.add_argument("--dir", default=".", help="Target local-box directory")
+    p_doc.add_argument("--min-disk-gb", type=float, default=5.0, help="Minimum free disk GB (0 disables check)")
     p_doc.add_argument("--json", action="store_true", help="Emit JSON output")
     p_doc.set_defaults(func=cmd_doctor)
+
+    p_hg = sub.add_parser("hostguard", help="Run HostGuard policy and resource checks")
+    hg_sub = p_hg.add_subparsers(dest="hg_cmd", required=True)
+    p_hg_check = hg_sub.add_parser("check", help="Check HostGuard policy, compose limits, and host pressure")
+    p_hg_check.add_argument("--dir", default=".", help="Target local-box directory")
+    p_hg_check.add_argument("--min-disk-gb", type=float, default=5.0, help="Minimum free disk GB")
+    p_hg_check.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_hg_check.set_defaults(func=cmd_hostguard)
 
     p_ten = sub.add_parser("tenant", help="Manage organization tenants and scope:// boundaries")
     ten_sub = p_ten.add_subparsers(dest="tenant_cmd", required=True)

@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "onitok-cli"
+version = "0.1.0"
+description = "Zero-dependency Onitok Local Box installer, doctor, tenant manager, CA exporter, and data-plane.line/v1 operator."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+classifiers = ["Private :: Do Not Upload"]
+dependencies = []
+
+[project.scripts]
+onitok = "onitok_cli.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

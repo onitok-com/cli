@@ -1,0 +1,77 @@
+{
+  "schema": "wellmanifest.project-ssot/v1",
+  "id": "onitok-com.cli",
+  "name": "Onitok Local Box operator CLI",
+  "version": "0.1.0",
+  "purpose": "Provision, validate, manage tenants, export CA bundles, and execute data-plane.line/v1 commands for Onitok Local Box.",
+  "placement": {
+    "home": "subactor",
+    "shape": "runtime_service",
+    "runtimeOwner": "subactor",
+    "adopt": [
+      "wellmanifest/data-gateway",
+      "wellmanifest/poa",
+      "wellmanifest/secrets",
+      "wellmanifest/project-ssot",
+      "wellmanifest/new-project"
+    ]
+  },
+  "owners": [
+    {
+      "kind": "repository",
+      "id": "github:onitok-com/cli"
+    }
+  ],
+  "policy": {
+    "kind": "project_policy",
+    "descriptionIsProjection": true,
+    "readmeAuthority": "generated_from_document",
+    "unknownPolicy": "reject",
+    "effectModel": "propose-only",
+    "analyzerTreatAsDebtUntilInterview": false,
+    "adoptDoesNotImplyHome": true,
+    "forbid": [
+      "treat_readme_as_authority",
+      "treat_analyzer_as_debt",
+      "infer_home_from_adopt",
+      "runtime_service_in_wellmanifest",
+      "crawl_live_repository",
+      "copy_adopted_standard"
+    ],
+    "actions": [
+      { "do": "use_document_as_ssot" },
+      { "do": "map_adopted_standard" },
+      { "do": "record_evidence_digest" }
+    ]
+  },
+  "adopted": [
+    { "standard": "wellmanifest.data-gateway", "relation": "maps-to" },
+    { "standard": "wellmanifest.poa", "relation": "maps-to" },
+    { "standard": "wellmanifest.secrets", "relation": "maps-to" },
+    { "standard": "wellmanifest.project-ssot", "relation": "maps-to" },
+    { "standard": "wellmanifest.new-project", "relation": "maps-to" }
+  ],
+  "evidence": [
+    {
+      "id": "pyproject",
+      "kind": "pyproject",
+      "path": "pyproject.toml",
+      "precedence": 40,
+      "role": "packaging"
+    },
+    {
+      "id": "governance",
+      "kind": "governance-manifest",
+      "path": ".governance/manifest.json",
+      "precedence": 80,
+      "role": "authority"
+    }
+  ],
+  "relations": [],
+  "packaging": {
+    "kind": "pip",
+    "path": "pyproject.toml"
+  },
+  "questions": [],
+  "conflicts": []
+}

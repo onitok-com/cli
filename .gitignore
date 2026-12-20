@@ -1,0 +1,11 @@
+/.worktrees/
+.subactor/recovery/
+.subactor/cache/
+__pycache__/
+*.pyc
+build/
+dist/
+*.egg-info/
+.env
+tenants.json
+ca-export/

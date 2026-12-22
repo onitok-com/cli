@@ -1,4 +1,4 @@
-"""Onitok Local Box operator CLI (init, doctor, tenant, cert, line)."""
+"""Onitok Local Box operator CLI (init, doctor, tenant, cert, discover, line)."""
 
 from __future__ import annotations
 
@@ -15,6 +15,12 @@ from pathlib import Path
 from typing import Any
 
 from onitok_cli import __version__
+from onitok_cli.discover import (
+    DEFAULT_ARP_PATH,
+    DEFAULT_STATE_FILE,
+    DEFAULT_TELLMESH_NOTIFY_URL,
+    cmd_discover,
+)
 from onitok_cli.line import execute_line
 
 SCOPE_RE = re.compile(r"^scope://[a-z0-9.-]+/[a-z0-9-]+/[a-z0-9-]+(/[a-z0-9-]+){0,2}$")
@@ -421,6 +427,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_cexp.add_argument("--container", default="onitok-local-box-ingress-1", help="Caddy container name")
     p_cexp.add_argument("--ca-file", default="", help="Read CA cert from a local file instead of docker exec")
     p_cexp.set_defaults(func=cmd_cert_export)
+
+    p_disc = sub.add_parser("discover", help="Discover LAN devices and optionally notify TellMesh for new hosts")
+    p_disc.add_argument("--arp-file", default=str(DEFAULT_ARP_PATH), help="Linux ARP table path (default: /proc/net/arp)")
+    p_disc.add_argument("--state-file", default=str(DEFAULT_STATE_FILE), help="Seen-devices JSON path (mode 0600)")
+    p_disc.add_argument("--host", action="append", default=[], help="Explicit private IPv4 host to include (repeatable)")
+    p_disc.add_argument("--include-docker", action="store_true", help="Include docker*/br-*/veth* interfaces")
+    p_disc.add_argument("--no-mdns", action="store_true", help="Skip optional avahi-browse mDNS query")
+    p_disc.add_argument("--mdns-timeout", type=float, default=2.0, help="mDNS query timeout seconds")
+    p_disc.add_argument("--probe-http", action="store_true", help="Probe private IPv4 hosts for Onitok/HeyESP pairing UI")
+    p_disc.add_argument("--probe-timeout", type=float, default=1.5, help="HTTP probe timeout seconds")
+    p_disc.add_argument("--only-pairing", action="store_true", help="Keep only hosts matching a pairing UI")
+    p_disc.add_argument("--notify-tellmesh", action="store_true", help="POST new devices to TellMesh /gw/v1/notify using TELLMESH_NOTIFY_TOKEN")
+    p_disc.add_argument("--tellmesh-url", default=DEFAULT_TELLMESH_NOTIFY_URL, help="TellMesh notify HTTPS endpoint")
+    p_disc.add_argument("--max-notify", type=int, default=5, help="Maximum notifications sent per run")
+    p_disc.add_argument("--dry-run", action="store_true", help="Plan notifications without POSTing or saving state")
+    p_disc.add_argument("--no-save", action="store_true", help="Do not update the seen-devices state file")
+    p_disc.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_disc.set_defaults(func=cmd_discover)
 
     p_line = sub.add_parser("line", help="Execute a wellmanifest/data-gateway data-plane.line/v1 command")
     p_line.add_argument("statement", help="Single-line command: '<op>: <target> <json>'")
